@@ -1,0 +1,6 @@
+{
+  "name": "MKN TRADERS",
+  "description": "Trusted supplier of River Sand, M-Sand, P-Sand, 20mm & 40mm Aggregates, Jelly Stones, and Stone Dust. Building Strong Foundations, Delivering Quality.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

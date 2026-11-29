@@ -1,0 +1,156 @@
+{
+  "entities": {
+    "Booking": {
+      "title": "Booking",
+      "description": "A customer material order and delivery appointment submitted through MKN TRADERS.",
+      "type": "object",
+      "properties": {
+        "bookingCode": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 24,
+          "pattern": "^MKN-[A-Z0-9]+$",
+          "description": "Human-readable booking reference code."
+        },
+        "customerName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100,
+          "description": "Customer or construction company name."
+        },
+        "phoneNumber": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 20,
+          "pattern": "^[0-9+\\-\\s()]{8,20}$",
+          "description": "Customer contact phone number."
+        },
+        "material": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80,
+          "description": "Requested sand or aggregate grade."
+        },
+        "quantity": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 30,
+          "description": "Requested material volume or weight."
+        },
+        "unit": {
+          "type": "string",
+          "enum": ["Tons", "CFT", "Tipper Loads"],
+          "description": "Measurement unit for the requested quantity."
+        },
+        "deliveryLocation": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 200,
+          "description": "Site delivery address or corridor."
+        },
+        "preferredDate": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 30,
+          "description": "Requested delivery or appointment date."
+        },
+        "preferredSlot": {
+          "type": "string",
+          "enum": [
+            "Morning (6AM - 12PM)",
+            "Afternoon (12PM - 4PM)",
+            "Evening (4PM - 8PM)",
+            "Flexible"
+          ],
+          "description": "Preferred delivery time window."
+        },
+        "requirements": {
+          "type": "string",
+          "maxLength": 600,
+          "description": "Additional customer notes or unloading instructions."
+        },
+        "adminNotes": {
+          "type": "string",
+          "maxLength": 600,
+          "description": "Internal dispatch notes added by admin."
+        },
+        "assignedVehicle": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Assigned tipper or dispatch vehicle identifier."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "confirmed", "dispatched", "completed", "cancelled"],
+          "description": "Current appointment and dispatch lifecycle status."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when booking was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when booking was last updated."
+        }
+      },
+      "required": [
+        "bookingCode",
+        "customerName",
+        "phoneNumber",
+        "material",
+        "quantity",
+        "unit",
+        "deliveryLocation",
+        "preferredDate",
+        "preferredSlot",
+        "requirements",
+        "adminNotes",
+        "assignedVehicle",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authorized MKN TRADERS administrator record.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 120,
+          "description": "Verified admin email address."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Administrator display name."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when admin entry was created."
+        }
+      },
+      "required": ["email", "displayName", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/bookings/{bookingId}": {
+      "schema": {
+        "$ref": "#/entities/Booking"
+      },
+      "description": "Customer material bookings and delivery appointments managed by MKN TRADERS admins."
+    },
+    "/admins/{adminId}": {
+      "schema": {
+        "$ref": "#/entities/AdminUser"
+      },
+      "description": "Authorized admin UIDs granted full booking management privileges."
+    }
+  }
+}
