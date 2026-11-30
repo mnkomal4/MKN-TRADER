@@ -1,18 +1,3 @@
-import {
-  collection,
-  deleteDoc,
-  doc,
-  onSnapshot,
-  orderBy,
-  query,
-  serverTimestamp,
-  setDoc,
-  Timestamp,
-  updateDoc,
-  type Unsubscribe,
-} from 'firebase/firestore';
-import {db, handleFirestoreError, OperationType} from '../firebase';
-
 export type BookingUnit = 'Tons' | 'CFT' | 'Tipper Loads';
 
 export type PreferredSlot =
@@ -58,8 +43,8 @@ export interface BookingRecord {
   adminNotes: string;
   assignedVehicle: string;
   status: BookingStatus;
-  createdAt: Timestamp | null;
-  updatedAt: Timestamp | null;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface CreateBookingInput {
@@ -89,168 +74,116 @@ export interface UpdateBookingInput {
   status: BookingStatus;
 }
 
-function generateBookingId(): string {
-  const randomPart = Math.random().toString(36).substring(2, 8).toUpperCase();
-  return `bk_${Date.now()}_${randomPart}`;
+export interface AdminAuthStatus {
+  configured: boolean;
+  envOverride: boolean;
+  storageMode: 'postgresql' | 'local-disk';
+  authenticated: boolean;
+  username: string | null;
 }
 
-function generateBookingCode(): string {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let suffix = '';
-  for (let i = 0; i < 6; i++) {
-    suffix += chars.charAt(Math.floor(Math.random() * chars.length));
+async function parseApiResponse<T>(res: Response): Promise<T> {
+  const data = (await res.json().catch(() => ({}))) as T & {error?: string};
+  if (!res.ok) {
+    throw new Error(data?.error || `Request failed with status ${res.status}`);
   }
-  return `MKN-${suffix}`;
-}
-
-function clampString(value: string, maxLen: number): string {
-  return value.trim().slice(0, maxLen);
+  return data;
 }
 
 export async function createCustomerBooking(
   input: CreateBookingInput
 ): Promise<{id: string; bookingCode: string}> {
-  const id = generateBookingId();
-  const bookingCode = generateBookingCode();
-  const path = `bookings/${id}`;
+  const res = await fetch('/api/bookings', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(input),
+  });
+  return parseApiResponse<{id: string; bookingCode: string}>(res);
+}
 
-  const payload = {
-    bookingCode,
-    customerName: clampString(input.customerName, 100),
-    phoneNumber: clampString(input.phoneNumber, 20),
-    material: clampString(input.material, 80),
-    quantity: clampString(input.quantity, 30),
-    unit: input.unit,
-    deliveryLocation: clampString(input.deliveryLocation, 200),
-    preferredDate: clampString(input.preferredDate || 'Immediate', 30),
-    preferredSlot: input.preferredSlot,
-    requirements: clampString(input.requirements, 600),
-    adminNotes: '',
-    assignedVehicle: '',
-    status: 'pending' as BookingStatus,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  };
-
-  try {
-    await setDoc(doc(db, 'bookings', id), payload);
-    return {id, bookingCode};
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
+export async function getAdminAuthStatus(token?: string | null): Promise<AdminAuthStatus> {
+  const headers: Record<string, string> = {};
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
   }
+  const res = await fetch('/api/admin/auth/status', {headers});
+  return parseApiResponse<AdminAuthStatus>(res);
+}
+
+export async function setupAdminAccount(
+  username: string,
+  password: string
+): Promise<{token: string; username: string}> {
+  const res = await fetch('/api/admin/setup', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({username, password}),
+  });
+  return parseApiResponse<{token: string; username: string}>(res);
+}
+
+export async function loginAdminAccount(
+  username: string,
+  password: string
+): Promise<{token: string; username: string}> {
+  const res = await fetch('/api/admin/login', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({username, password}),
+  });
+  return parseApiResponse<{token: string; username: string}>(res);
+}
+
+export async function fetchAdminBookings(token: string): Promise<BookingRecord[]> {
+  const res = await fetch('/api/admin/bookings', {
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+  const data = await parseApiResponse<{bookings: BookingRecord[]}>(res);
+  return data.bookings;
 }
 
 export async function createAdminBooking(
+  token: string,
   input: UpdateBookingInput
-): Promise<{id: string; bookingCode: string}> {
-  const id = generateBookingId();
-  const bookingCode = generateBookingCode();
-  const path = `bookings/${id}`;
-
-  const payload = {
-    bookingCode,
-    customerName: clampString(input.customerName, 100),
-    phoneNumber: clampString(input.phoneNumber, 20),
-    material: clampString(input.material, 80),
-    quantity: clampString(input.quantity, 30),
-    unit: input.unit,
-    deliveryLocation: clampString(input.deliveryLocation, 200),
-    preferredDate: clampString(input.preferredDate || 'Immediate', 30),
-    preferredSlot: input.preferredSlot,
-    requirements: clampString(input.requirements, 600),
-    adminNotes: clampString(input.adminNotes, 600),
-    assignedVehicle: clampString(input.assignedVehicle, 60),
-    status: input.status,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  };
-
-  try {
-    await setDoc(doc(db, 'bookings', id), payload);
-    return {id, bookingCode};
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
-  }
-}
-
-export function subscribeToBookings(
-  onData: (bookings: BookingRecord[]) => void,
-  onError: (error: Error) => void
-): Unsubscribe {
-  const bookingsQuery = query(
-    collection(db, 'bookings'),
-    orderBy('createdAt', 'desc')
-  );
-
-  return onSnapshot(
-    bookingsQuery,
-    (snapshot) => {
-      const records: BookingRecord[] = snapshot.docs.map((docSnap) => {
-        const data = docSnap.data();
-        return {
-          id: docSnap.id,
-          bookingCode: String(data.bookingCode ?? ''),
-          customerName: String(data.customerName ?? ''),
-          phoneNumber: String(data.phoneNumber ?? ''),
-          material: String(data.material ?? ''),
-          quantity: String(data.quantity ?? ''),
-          unit: (data.unit as BookingUnit) ?? 'Tons',
-          deliveryLocation: String(data.deliveryLocation ?? ''),
-          preferredDate: String(data.preferredDate ?? 'Immediate'),
-          preferredSlot: (data.preferredSlot as PreferredSlot) ?? 'Flexible',
-          requirements: String(data.requirements ?? ''),
-          adminNotes: String(data.adminNotes ?? ''),
-          assignedVehicle: String(data.assignedVehicle ?? ''),
-          status: (data.status as BookingStatus) ?? 'pending',
-          createdAt: data.createdAt instanceof Timestamp ? data.createdAt : null,
-          updatedAt: data.updatedAt instanceof Timestamp ? data.updatedAt : null,
-        };
-      });
-      onData(records);
+): Promise<BookingRecord> {
+  const res = await fetch('/api/admin/bookings', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
     },
-    (error) => {
-      try {
-        handleFirestoreError(error, OperationType.LIST, 'bookings');
-      } catch (wrapped) {
-        onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
-      }
-    }
-  );
+    body: JSON.stringify(input),
+  });
+  const data = await parseApiResponse<{booking: BookingRecord}>(res);
+  return data.booking;
 }
 
 export async function updateBookingRecord(
+  token: string,
   id: string,
   updates: UpdateBookingInput
-): Promise<void> {
-  const path = `bookings/${id}`;
-  try {
-    await updateDoc(doc(db, 'bookings', id), {
-      customerName: clampString(updates.customerName, 100),
-      phoneNumber: clampString(updates.phoneNumber, 20),
-      material: clampString(updates.material, 80),
-      quantity: clampString(updates.quantity, 30),
-      unit: updates.unit,
-      deliveryLocation: clampString(updates.deliveryLocation, 200),
-      preferredDate: clampString(updates.preferredDate || 'Immediate', 30),
-      preferredSlot: updates.preferredSlot,
-      requirements: clampString(updates.requirements, 600),
-      adminNotes: clampString(updates.adminNotes, 600),
-      assignedVehicle: clampString(updates.assignedVehicle, 60),
-      status: updates.status,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
+): Promise<BookingRecord> {
+  const res = await fetch(`/api/admin/bookings/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(updates),
+  });
+  const data = await parseApiResponse<{booking: BookingRecord}>(res);
+  return data.booking;
 }
 
 export async function updateBookingStatus(
+  token: string,
   id: string,
   booking: BookingRecord,
-  nextStatus: BookingStatus,
-  adminNoteAppend?: string
-): Promise<void> {
-  return updateBookingRecord(id, {
+  nextStatus: BookingStatus
+): Promise<BookingRecord> {
+  return updateBookingRecord(token, id, {
     customerName: booking.customerName,
     phoneNumber: booking.phoneNumber,
     material: booking.material,
@@ -260,17 +193,18 @@ export async function updateBookingStatus(
     preferredDate: booking.preferredDate,
     preferredSlot: booking.preferredSlot,
     requirements: booking.requirements,
-    adminNotes: adminNoteAppend ?? booking.adminNotes,
+    adminNotes: booking.adminNotes,
     assignedVehicle: booking.assignedVehicle,
     status: nextStatus,
   });
 }
 
-export async function deleteBookingRecord(id: string): Promise<void> {
-  const path = `bookings/${id}`;
-  try {
-    await deleteDoc(doc(db, 'bookings', id));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
-  }
+export async function deleteBookingRecord(token: string, id: string): Promise<void> {
+  const res = await fetch(`/api/admin/bookings/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+  await parseApiResponse<{deleted: boolean}>(res);
 }

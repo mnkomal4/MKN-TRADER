@@ -1,5 +1,4 @@
-import {useEffect, useMemo, useState, type FormEvent} from 'react';
-import {onAuthStateChanged, signInWithPopup, signOut, type User} from 'firebase/auth';
+import {useCallback, useEffect, useMemo, useState, type FormEvent} from 'react';
 import {
   ArrowLeft,
   Calendar,
@@ -7,28 +6,33 @@ import {
   Clock,
   Edit3,
   Inbox,
+  KeyRound,
   LogIn,
   LogOut,
   MessageCircle,
   Phone,
   Plus,
+  RefreshCw,
   Search,
-  ShieldAlert,
+  ShieldCheck,
   Trash2,
   Truck,
   X,
   XCircle,
 } from 'lucide-react';
-import {auth, googleProvider} from '../firebase';
 import {PRODUCTS, buildWhatsAppUrl} from '../data/materials';
 import {
   BOOKING_STATUSES,
   PREFERRED_SLOTS,
   createAdminBooking,
   deleteBookingRecord,
-  subscribeToBookings,
+  fetchAdminBookings,
+  getAdminAuthStatus,
+  loginAdminAccount,
+  setupAdminAccount,
   updateBookingRecord,
   updateBookingStatus,
+  type AdminAuthStatus,
   type BookingRecord,
   type BookingStatus,
   type BookingUnit,
@@ -78,9 +82,10 @@ const STATUS_META: Record<
   },
 };
 
-function formatCreatedAt(booking: BookingRecord): string {
-  if (!booking.createdAt) return 'Just now';
-  const date = booking.createdAt.toDate();
+function formatCreatedAt(isoDate: string): string {
+  if (!isoDate) return 'Just now';
+  const date = new Date(isoDate);
+  if (Number.isNaN(date.getTime())) return 'Just now';
   return date.toLocaleDateString('en-IN', {
     day: '2-digit',
     month: 'short',
@@ -108,13 +113,20 @@ const EMPTY_EDITOR_STATE: UpdateBookingInput = {
 };
 
 export function AdminPanel({onBackToSite}: AdminPanelProps) {
-  const [user, setUser] = useState<User | null>(null);
-  const [authReady, setAuthReady] = useState(false);
+  // Session token kept strictly in React memory (never persisted to localStorage/sessionStorage)
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [adminUsername, setAdminUsername] = useState<string | null>(null);
+  const [authStatus, setAuthStatus] = useState<AdminAuthStatus | null>(null);
+  const [checkingStatus, setCheckingStatus] = useState(true);
+
+  const [loginUsername, setLoginUsername] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
-  const [signingIn, setSigningIn] = useState(false);
+  const [submittingAuth, setSubmittingAuth] = useState(false);
 
   const [bookings, setBookings] = useState<BookingRecord[]>([]);
-  const [loadingData, setLoadingData] = useState(true);
+  const [loadingData, setLoadingData] = useState(false);
   const [dataError, setDataError] = useState<string | null>(null);
 
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
@@ -128,50 +140,54 @@ export function AdminPanel({onBackToSite}: AdminPanelProps) {
   const [editorError, setEditorError] = useState<string | null>(null);
   const [savingEditor, setSavingEditor] = useState(false);
 
-  // Inline confirmation for destructive delete or quick cancel
+  // Inline confirmation for destructive delete
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [busyRowId, setBusyRowId] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (nextUser) => {
-      setUser(nextUser);
-      setAuthReady(true);
-    });
-    return () => unsub();
+  const refreshAuthStatus = useCallback(async (token?: string | null) => {
+    setCheckingStatus(true);
+    try {
+      const status = await getAdminAuthStatus(token);
+      setAuthStatus(status);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Unable to reach admin server.');
+    } finally {
+      setCheckingStatus(false);
+    }
   }, []);
 
   useEffect(() => {
-    if (!authReady || !user) {
-      setBookings([]);
-      setLoadingData(false);
-      return;
-    }
+    void refreshAuthStatus(null);
+  }, [refreshAuthStatus]);
 
+  const loadBookings = useCallback(async (token: string) => {
     setLoadingData(true);
     setDataError(null);
-
-    const unsubscribe = subscribeToBookings(
-      (records) => {
-        setBookings(records);
-        setLoadingData(false);
-        setDataError(null);
-      },
-      (err) => {
-        setLoadingData(false);
-        let parsedMessage = err.message;
-        try {
-          const obj = JSON.parse(err.message) as {error?: string};
-          if (obj.error) parsedMessage = obj.error;
-        } catch {
-          // keep original message
-        }
-        setDataError(parsedMessage);
+    try {
+      const items = await fetchAdminBookings(token);
+      setBookings(items);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to load bookings.';
+      if (msg.toLowerCase().includes('session') || msg.toLowerCase().includes('authentication')) {
+        setAuthToken(null);
+        setAdminUsername(null);
+        setAuthError(msg);
+      } else {
+        setDataError(msg);
       }
-    );
+    } finally {
+      setLoadingData(false);
+    }
+  }, []);
 
-    return () => unsubscribe();
-  }, [authReady, user]);
+  useEffect(() => {
+    if (!authToken) {
+      setBookings([]);
+      return;
+    }
+    void loadBookings(authToken);
+  }, [authToken, loadBookings]);
 
   useEffect(() => {
     if (!toastMessage) return;
@@ -179,25 +195,50 @@ export function AdminPanel({onBackToSite}: AdminPanelProps) {
     return () => window.clearTimeout(t);
   }, [toastMessage]);
 
-  const handleSignIn = async () => {
+  const handleFirstRunSetup = async (e: FormEvent) => {
+    e.preventDefault();
     setAuthError(null);
-    setSigningIn(true);
+    if (loginPassword !== confirmPassword) {
+      setAuthError('Passwords do not match.');
+      return;
+    }
+    setSubmittingAuth(true);
     try {
-      await signInWithPopup(auth, googleProvider);
-    } catch (error) {
-      setAuthError(
-        error instanceof Error
-          ? error.message
-          : 'Could not complete Google sign-in. Please try again.'
-      );
+      const res = await setupAdminAccount(loginUsername, loginPassword);
+      setAuthToken(res.token);
+      setAdminUsername(res.username);
+      setLoginPassword('');
+      setConfirmPassword('');
+      await refreshAuthStatus(res.token);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Could not complete setup.');
     } finally {
-      setSigningIn(false);
+      setSubmittingAuth(false);
     }
   };
 
-  const handleSignOut = async () => {
-    await signOut(auth);
+  const handleLogin = async (e: FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setSubmittingAuth(true);
+    try {
+      const res = await loginAdminAccount(loginUsername, loginPassword);
+      setAuthToken(res.token);
+      setAdminUsername(res.username);
+      setLoginPassword('');
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Invalid username or password.');
+    } finally {
+      setSubmittingAuth(false);
+    }
+  };
+
+  const handleSignOut = () => {
+    setAuthToken(null);
+    setAdminUsername(null);
+    setBookings([]);
     setDataError(null);
+    setAuthError(null);
   };
 
   const counts = useMemo(() => {
@@ -264,6 +305,7 @@ export function AdminPanel({onBackToSite}: AdminPanelProps) {
 
   const handleSaveEditor = async (e: FormEvent) => {
     e.preventDefault();
+    if (!authToken) return;
     setEditorError(null);
 
     if (editorForm.customerName.trim().length < 2) {
@@ -288,33 +330,28 @@ export function AdminPanel({onBackToSite}: AdminPanelProps) {
     setSavingEditor(true);
     try {
       if (editingRecord) {
-        await updateBookingRecord(editingRecord.id, editorForm);
+        const updated = await updateBookingRecord(authToken, editingRecord.id, editorForm);
+        setBookings((prev) => prev.map((b) => (b.id === updated.id ? updated : b)));
         setToastMessage(`Updated booking ${editingRecord.bookingCode}`);
       } else {
-        const res = await createAdminBooking(editorForm);
-        setToastMessage(`Logged new booking ${res.bookingCode}`);
+        const created = await createAdminBooking(authToken, editorForm);
+        setBookings((prev) => [created, ...prev]);
+        setToastMessage(`Logged new booking ${created.bookingCode}`);
       }
       setEditorOpen(false);
     } catch (err) {
-      let msg = 'Unable to save booking changes.';
-      if (err instanceof Error) {
-        try {
-          const parsed = JSON.parse(err.message) as {error?: string};
-          msg = parsed.error || err.message;
-        } catch {
-          msg = err.message;
-        }
-      }
-      setEditorError(msg);
+      setEditorError(err instanceof Error ? err.message : 'Unable to save booking changes.');
     } finally {
       setSavingEditor(false);
     }
   };
 
   const handleQuickStatus = async (record: BookingRecord, nextStatus: BookingStatus) => {
+    if (!authToken) return;
     setBusyRowId(record.id);
     try {
-      await updateBookingStatus(record.id, record, nextStatus);
+      const updated = await updateBookingStatus(authToken, record.id, record, nextStatus);
+      setBookings((prev) => prev.map((b) => (b.id === updated.id ? updated : b)));
       setToastMessage(`Booking ${record.bookingCode} marked ${nextStatus}`);
     } catch (err) {
       setToastMessage(err instanceof Error ? err.message : 'Status update failed.');
@@ -324,9 +361,11 @@ export function AdminPanel({onBackToSite}: AdminPanelProps) {
   };
 
   const handleDelete = async (record: BookingRecord) => {
+    if (!authToken) return;
     setBusyRowId(record.id);
     try {
-      await deleteBookingRecord(record.id);
+      await deleteBookingRecord(authToken, record.id);
+      setBookings((prev) => prev.filter((b) => b.id !== record.id));
       setConfirmDeleteId(null);
       setToastMessage(`Removed booking ${record.bookingCode}`);
     } catch (err) {
@@ -336,17 +375,18 @@ export function AdminPanel({onBackToSite}: AdminPanelProps) {
     }
   };
 
-  // Auth loading state
-  if (!authReady) {
+  if (checkingStatus) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#F6F3EE] text-[#141517]">
-        <div className="text-sm font-medium text-[#5A5E66]">Checking admin session...</div>
+        <div className="text-sm font-medium text-[#5A5E66]">Connecting to dispatch server...</div>
       </div>
     );
   }
 
-  // Unauthenticated gate
-  if (!user) {
+  // Unauthenticated gate (First-Run Setup OR Login)
+  if (!authToken) {
+    const needsFirstRunSetup = authStatus && !authStatus.configured;
+
     return (
       <div className="flex min-h-screen flex-col justify-between bg-[#141517] px-4 py-8 text-white">
         <div className="mx-auto flex w-full max-w-6xl items-center justify-between">
@@ -358,7 +398,9 @@ export function AdminPanel({onBackToSite}: AdminPanelProps) {
             <ArrowLeft className="h-4 w-4" aria-hidden="true" />
             <span>Back to MKN TRADERS</span>
           </button>
-          <span className="font-mono text-xs text-white/60">DISPATCH ADMIN CONSOLE</span>
+          <span className="font-mono text-xs text-white/60">
+            {authStatus?.storageMode === 'postgresql' ? 'POSTGRESQL BACKEND' : 'RENDER SERVER'}
+          </span>
         </div>
 
         <div className="mx-auto my-auto w-full max-w-md rounded-lg border border-white/12 bg-[#1D1F23] p-8">
@@ -372,78 +414,170 @@ export function AdminPanel({onBackToSite}: AdminPanelProps) {
             </span>
           </div>
 
-          <h1 className="mt-6 font-display text-2xl font-bold tracking-tight">
-            Admin Dispatch Sign-In
-          </h1>
-          <p className="mt-2 text-sm leading-relaxed text-white/75">
-            Sign in with your authorized Google account to view customer bookings, schedule tipper
-            dispatches, edit appointment windows, or cancel orders.
-          </p>
+          {needsFirstRunSetup ? (
+            <>
+              <div className="mt-6 flex items-center gap-2 text-xs font-semibold text-[#E85D1A]">
+                <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+                <span>One-Time Admin Setup</span>
+              </div>
+              <h1 className="mt-1.5 font-display text-2xl font-bold tracking-tight">
+                Claim Admin Credentials
+              </h1>
+              <p className="mt-2 text-sm leading-relaxed text-white/75">
+                Create your admin username and password for this dispatch console. Your password
+                is hashed securely on the server. Once claimed, setup locks automatically.
+              </p>
 
-          {authError && (
-            <div
-              role="alert"
-              className="mt-4 rounded-md border border-[#EF4444]/40 bg-[#EF4444]/10 p-3 text-xs text-[#FCA5A5]"
-            >
-              {authError}
-            </div>
+              {authError && (
+                <div
+                  role="alert"
+                  className="mt-4 rounded-md border border-[#EF4444]/40 bg-[#EF4444]/10 p-3 text-xs text-[#FCA5A5]"
+                >
+                  {authError}
+                </div>
+              )}
+
+              <form onSubmit={handleFirstRunSetup} className="mt-5 space-y-4">
+                <div>
+                  <label
+                    htmlFor="setup-username"
+                    className="block text-xs font-semibold text-white/85"
+                  >
+                    Admin Username
+                  </label>
+                  <input
+                    id="setup-username"
+                    type="text"
+                    required
+                    autoComplete="username"
+                    value={loginUsername}
+                    onChange={(e) => setLoginUsername(e.target.value)}
+                    placeholder="Choose your admin username"
+                    className="mt-1.5 min-h-[44px] w-full rounded-md border border-white/15 bg-[#141517] px-3.5 py-2 text-sm text-white placeholder:text-white/40 focus:border-[#E85D1A] focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="setup-password"
+                    className="block text-xs font-semibold text-white/85"
+                  >
+                    Password
+                  </label>
+                  <input
+                    id="setup-password"
+                    type="password"
+                    required
+                    autoComplete="new-password"
+                    value={loginPassword}
+                    onChange={(e) => setLoginPassword(e.target.value)}
+                    placeholder="Minimum 4 characters"
+                    className="mt-1.5 min-h-[44px] w-full rounded-md border border-white/15 bg-[#141517] px-3.5 py-2 text-sm text-white placeholder:text-white/40 focus:border-[#E85D1A] focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="setup-confirm"
+                    className="block text-xs font-semibold text-white/85"
+                  >
+                    Confirm Password
+                  </label>
+                  <input
+                    id="setup-confirm"
+                    type="password"
+                    required
+                    autoComplete="new-password"
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder="Re-enter password"
+                    className="mt-1.5 min-h-[44px] w-full rounded-md border border-white/15 bg-[#141517] px-3.5 py-2 text-sm text-white placeholder:text-white/40 focus:border-[#E85D1A] focus:outline-none"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={submittingAuth}
+                  className="mt-2 flex min-h-[48px] w-full items-center justify-center gap-2 rounded-md bg-[#E85D1A] px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#CC4B0E] disabled:opacity-60"
+                >
+                  <KeyRound className="h-4 w-4" aria-hidden="true" />
+                  <span>{submittingAuth ? 'Creating Admin...' : 'Set Admin Account & Open Panel'}</span>
+                </button>
+              </form>
+            </>
+          ) : (
+            <>
+              <h1 className="mt-6 font-display text-2xl font-bold tracking-tight">
+                Admin Dispatch Sign-In
+              </h1>
+              <p className="mt-2 text-sm leading-relaxed text-white/75">
+                Enter your administrator username and password to view bookings, schedule
+                deliveries, edit appointments, or cancel orders.
+              </p>
+
+              {authError && (
+                <div
+                  role="alert"
+                  className="mt-4 rounded-md border border-[#EF4444]/40 bg-[#EF4444]/10 p-3 text-xs text-[#FCA5A5]"
+                >
+                  {authError}
+                </div>
+              )}
+
+              <form onSubmit={handleLogin} className="mt-5 space-y-4">
+                <div>
+                  <label
+                    htmlFor="login-username"
+                    className="block text-xs font-semibold text-white/85"
+                  >
+                    Username
+                  </label>
+                  <input
+                    id="login-username"
+                    type="text"
+                    required
+                    autoComplete="username"
+                    value={loginUsername}
+                    onChange={(e) => setLoginUsername(e.target.value)}
+                    placeholder="Enter admin username"
+                    className="mt-1.5 min-h-[44px] w-full rounded-md border border-white/15 bg-[#141517] px-3.5 py-2 text-sm text-white placeholder:text-white/40 focus:border-[#E85D1A] focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="login-password"
+                    className="block text-xs font-semibold text-white/85"
+                  >
+                    Password
+                  </label>
+                  <input
+                    id="login-password"
+                    type="password"
+                    required
+                    autoComplete="current-password"
+                    value={loginPassword}
+                    onChange={(e) => setLoginPassword(e.target.value)}
+                    placeholder="Enter admin password"
+                    className="mt-1.5 min-h-[44px] w-full rounded-md border border-white/15 bg-[#141517] px-3.5 py-2 text-sm text-white placeholder:text-white/40 focus:border-[#E85D1A] focus:outline-none"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={submittingAuth}
+                  className="mt-2 flex min-h-[48px] w-full items-center justify-center gap-2 rounded-md bg-[#E85D1A] px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#CC4B0E] disabled:opacity-60"
+                >
+                  <LogIn className="h-4 w-4" aria-hidden="true" />
+                  <span>{submittingAuth ? 'Verifying...' : 'Sign In to Dispatch Panel'}</span>
+                </button>
+              </form>
+            </>
           )}
-
-          <button
-            type="button"
-            disabled={signingIn}
-            onClick={handleSignIn}
-            className="mt-6 flex min-h-[48px] w-full items-center justify-center gap-2.5 rounded-md bg-[#E85D1A] px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#CC4B0E] disabled:opacity-60"
-          >
-            <LogIn className="h-4 w-4" aria-hidden="true" />
-            <span>{signingIn ? 'Signing in...' : 'Sign in with Google'}</span>
-          </button>
         </div>
 
         <div className="text-center text-xs text-white/45">
-          Authorized access only · MKN TRADERS Operations
-        </div>
-      </div>
-    );
-  }
-
-  // Permission denied gate for non-admin Google accounts
-  const isPermissionError =
-    dataError &&
-    (dataError.toLowerCase().includes('permission') ||
-      dataError.toLowerCase().includes('insufficient'));
-
-  if (isPermissionError) {
-    return (
-      <div className="flex min-h-screen items-center justify-center bg-[#F6F3EE] p-4 text-[#141517]">
-        <div className="w-full max-w-lg rounded-lg border border-black/12 bg-white p-8">
-          <div className="flex h-11 w-11 items-center justify-center rounded-md bg-[#DC2626]/10 text-[#DC2626]">
-            <ShieldAlert className="h-5 w-5" aria-hidden="true" />
-          </div>
-          <h1 className="mt-4 font-display text-2xl font-bold">Admin Access Required</h1>
-          <p className="mt-2 text-sm leading-relaxed text-[#5A5E66]">
-            Signed in as <span className="font-semibold text-[#141517]">{user.email}</span>,
-            which is not listed in the MKN TRADERS administrator allowlist. Please sign in with
-            the authorized dealer account to manage database bookings.
-          </p>
-          <div className="mt-6 flex flex-wrap gap-3">
-            <button
-              type="button"
-              onClick={handleSignOut}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-md bg-[#141517] px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-[#E85D1A]"
-            >
-              <LogOut className="h-4 w-4" aria-hidden="true" />
-              <span>Sign Out &amp; Switch Account</span>
-            </button>
-            <button
-              type="button"
-              onClick={onBackToSite}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-md border border-black/15 px-4 py-2 text-sm font-semibold text-[#141517] hover:bg-black/5"
-            >
-              <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-              <span>Return to Website</span>
-            </button>
-          </div>
+          Server-verified session · MKN TRADERS Operations
         </div>
       </div>
     );
@@ -505,7 +639,10 @@ export function AdminPanel({onBackToSite}: AdminPanelProps) {
         </div>
 
         <div className="border-t border-white/10 p-4">
-          <div className="truncate text-xs font-medium text-white/80">{user.email}</div>
+          <div className="truncate text-xs font-semibold text-white/90">{adminUsername}</div>
+          <div className="mt-0.5 font-mono text-[11px] text-white/50">
+            {authStatus?.storageMode === 'postgresql' ? 'PostgreSQL DB' : 'Render Local Store'}
+          </div>
           <div className="mt-3 flex flex-col gap-2">
             <button
               type="button"
@@ -529,7 +666,7 @@ export function AdminPanel({onBackToSite}: AdminPanelProps) {
 
       {/* Main Content Workspace */}
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Top Bar Contract: Breadcrumb on left, 1-2 primary actions on right */}
+        {/* Top Bar Contract */}
         <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-4 border-b border-black/10 bg-white px-4 sm:px-6 lg:px-8">
           <div className="flex min-w-0 items-center gap-3">
             <button
@@ -552,6 +689,19 @@ export function AdminPanel({onBackToSite}: AdminPanelProps) {
           </div>
 
           <div className="flex shrink-0 items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => authToken && void loadBookings(authToken)}
+              aria-label="Refresh bookings"
+              className="inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-md border border-black/15 bg-white px-3 py-2 text-xs font-semibold text-[#141517] transition-colors hover:bg-black/5 whitespace-nowrap sm:text-sm"
+            >
+              <RefreshCw
+                className={`h-4 w-4 ${loadingData ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              <span className="hidden sm:inline">Refresh</span>
+            </button>
+
             <button
               type="button"
               onClick={openCreateModal}
@@ -614,7 +764,8 @@ export function AdminPanel({onBackToSite}: AdminPanelProps) {
             <div className="p-4 sm:p-5">
               <div className="text-xs font-medium text-[#5A5E66]">Completed / Cancelled</div>
               <div className="mt-1 font-mono text-2xl font-medium text-[#141517] tabular-nums">
-                {counts.completed} <span className="text-sm text-[#5A5E66]">/ {counts.cancelled}</span>
+                {counts.completed}{' '}
+                <span className="text-sm text-[#5A5E66]">/ {counts.cancelled}</span>
               </div>
             </div>
           </div>
@@ -770,7 +921,7 @@ export function AdminPanel({onBackToSite}: AdminPanelProps) {
                               {booking.bookingCode}
                             </div>
                             <div className="mt-0.5 font-mono text-[11px] text-[#5A5E66] tabular-nums">
-                              {formatCreatedAt(booking)}
+                              {formatCreatedAt(booking.createdAt)}
                             </div>
                           </td>
 
@@ -934,7 +1085,6 @@ export function AdminPanel({onBackToSite}: AdminPanelProps) {
                 </div>
               )}
 
-              {/* Quick workflow actions when editing */}
               {editingRecord && (
                 <div className="rounded-md border border-black/10 bg-[#F6F3EE] p-3.5">
                   <div className="text-xs font-semibold text-[#5A5E66]">
@@ -1106,7 +1256,7 @@ export function AdminPanel({onBackToSite}: AdminPanelProps) {
                 </label>
                 <input
                   type="text"
-                  placeholder="e.g., KA-01-AB-4421 (10-Wheel Tipper)"
+                  placeholder="e.g., KA-40-AB-4421 (10-Wheel Tipper)"
                   value={editorForm.assignedVehicle}
                   onChange={(e) =>
                     setEditorForm({...editorForm, assignedVehicle: e.target.value})

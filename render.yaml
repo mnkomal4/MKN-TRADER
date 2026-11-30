@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: mkn-traders
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: NODE_ENV=production node server.ts
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: ADMIN_USERNAME
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: DATABASE_URL
+        fromDatabase:
+          name: mkn-traders-db
+          property: connectionString
+
+databases:
+  - name: mkn-traders-db
+    plan: free
